@@ -1,0 +1,336 @@
+\documentclass[11pt]{ctexbeamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{caption}[numbered]
+\setbeamerfont{footline}{size=\tiny}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage{iftex}
+\ifPDFTeX
+\else
+\setCJKmainfont{Noto Sans CJK SC}
+\setCJKsansfont{Noto Sans CJK SC}
+\setCJKmonofont{Noto Sans Mono CJK SC}
+\fi
+
+\title[SSL-DQN 样本效率]{自监督预训练(SSL)以及其变体可以提高DQN样本效率吗}
+\author[陈嘉诚等]{陈嘉诚 \quad 张礼贤 \quad 刘一非 \quad 谭泽宇}
+\institute[深圳河套学院]{深圳河套学院}
+\date{2026.6.24}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}[shrink=5]{为什么研究这个问题？}
+\footnotesize
+\begin{block}{核心设定}
+真实状态是 $8\times 8$ GridWorld 的 64 维 one-hot，但 agent 训练时只能看到冻结随机投影后的 $M$ 维观测。
+\[
+  s\in\mathbb{R}^{64}
+  \xrightarrow{\text{frozen random projection}}
+  o\in\mathbb{R}^{M},
+  \quad M\in\{128,256,512,1024\}
+\]
+\end{block}
+
+\begin{columns}[T]
+\column{0.48\textwidth}
+\begin{block}{研究动机}
+现实中的 RL agent 往往不能直接获得干净、低维、语义明确的状态，而是接收传感器或上游模型产生的高维观测。
+
+\vspace{2pt}
+即使这些观测包含足够信息，高维随机表示也可能让 DQN 更难优化、需要更多交互样本。
+\end{block}
+
+\vspace{-0.2cm}
+\begin{alertblock}{我们想回答}
+SSL 预训练能否把高维观测压缩成更适合控制的表示？仅靠重建学习到的表示是否足够，还是需要 RL loss 进一步注入任务相关信息？
+\end{alertblock}
+
+\column{0.52\textwidth}
+\vspace{0.5cm}
+\begin{enumerate}
+  \item $M$ 是否影响 DQN 样本效率？
+  \item SSL 是否提升样本效率？
+  \item 解冻 encoder 能否让状态表征包含更多任务相关信息？
+  \item Q-guided representation 能否比 reconstruction SSL 更快收敛？
+  \item SSL 的提升是否只是多了一层网络？
+  \item 是否依赖大的 hidden dimension？
+\end{enumerate}
+\end{columns}
+\end{frame}
+
+\begin{frame}{实验管线}
+\scriptsize
+\begin{block}{主要对比}
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item \textbf{Identity}: 直接使用 64 维 one-hot 状态。
+  \item \textbf{DQN-only}: 直接用 $M$ 维随机观测训练 DQN。
+  \item \textbf{SSL-DQN}: autoencoder 预训练 $M\to 64\to M$，再用 64 维 latent 训练 DQN。
+  \item \textbf{SSL fine-tune DQN}: SSL 预训练后，DQN 阶段解冻 encoder，用 RL loss 微调任务相关表征。
+  \item \textbf{QGR-DQN}: 用 Bellman loss 和 Q-supervised contrastive loss 联合预训练 encoder/Q head，再初始化 DQN。
+  \item \textbf{Extra-layer DQN}: 不做 SSL，只把 Q 网络从 2 层加到 3 层。
+\end{itemize}
+\end{block}
+
+\begin{block}{训练与指标}
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item Double DQN，默认 hidden dim $=256$。
+  \item 每个实验 5000 episodes，20 seeds。
+  \item 主指标：达到 90\% success rate 所需 episodes。
+  \item 辅助指标：最终成功率、最终路径长度、SSL reconstruction loss。
+\end{itemize}
+\end{block}
+\end{frame}
+
+\begin{frame}{六种实验管线}
+\begin{center}
+  \includegraphics[width=\textwidth,height=0.87\textheight,keepaspectratio]{figure/six_pipelines_image2_v10_joint_pretrain.png}
+\end{center}
+\end{frame}
+
+\begin{frame}{总体结果：样本效率}
+\begin{center}
+  \includegraphics[width=0.94\textwidth]{../analysis_output_updated/sample_efficiency.pdf}
+\end{center}
+\vspace{-0.15cm}
+\small
+\textbf{主结论：}普通 DQN 对高维随机观测非常敏感；SSL-DQN 在高维下显著更稳；QGR-DQN 进一步用 Q 信息引导表征预训练，平均更早达到 90\% 成功率；encoder fine-tuning 提高早期样本效率但少量 seed 下稳定性略弱；extra-layer 不能完全解释 SSL 的高维优势。
+\end{frame}
+
+\begin{frame}{RQ1：观测维度是否影响 DQN 样本效率？}
+\small
+\begin{table}
+\centering
+\begin{tabular}{ccccc}
+\toprule
+Pipeline & $M=128$ & $M=256$ & $M=512$ & $M=1024$ \\
+\midrule
+DQN-only & 400 & 400 & 1112 & 2700 \\
+Final SR & 0.90 & 0.80 & 0.70 & 0.30 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{block}{结论}
+观测维度显著影响 DQN。直接使用随机投影观测时，$M$ 从 128 增至 1024 后，达到 90\% 成功率所需 episodes 从约 400 增至 2700，最终成功率从 0.90 降至 0.30。
+\end{block}
+
+\begin{alertblock}{解释}
+高维随机观测增加了输入噪声与优化难度，使 DQN 的训练方差随 $M$ 增大而明显上升。
+\end{alertblock}
+\end{frame}
+
+\begin{frame}{RQ2：SSL 表示学习是否提升样本效率？}
+\small
+\begin{table}
+\centering
+\begin{tabular}{ccccc}
+\toprule
+Pipeline & $M=128$ & $M=256$ & $M=512$ & $M=1024$ \\
+\midrule
+SSL-DQN & 362 & 352 & 312 & 320 \\
+DQN-only & 400 & 400 & 1112 & 2700 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{block}{结论}
+SSL 明显提升样本效率，且优势随 $M$ 增大而扩大。特别是在 $M=512$ 和 $M=1024$ 时，SSL-DQN 基本保持 300--360 episodes 的稳定学习速度，而 DQN-only 明显退化。
+\end{block}
+
+\begin{block}{性能稳定性}
+SSL-DQN 在四个 $M$ 下最终成功率均为 1.00，路径长度稳定为最优 14 步。
+\end{block}
+\end{frame}
+
+\begin{frame}{RQ3：解冻 encoder 是否引入任务相关信息？}
+\small
+\begin{table}
+\centering
+\begin{tabular}{ccccc}
+\toprule
+Pipeline & $M=128$ & $M=256$ & $M=512$ & $M=1024$ \\
+\midrule
+SSL-DQN & 362 & 352 & 312 & 320 \\
+SSL fine-tune DQN & 200 & 267 & 250 & 200 \\
+Fine-tune Final SR & 1.00 & 1.00 & 0.67 & 1.00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{alertblock}{结论}
+解冻 encoder 明显加快早期学习，说明 RL loss 可以把任务相关信息写入状态表征，使表示不再只服务于观测重建。但 $M=512$ 下 3 个 seed 中有 1 个最终失败，说明 fine-tuning 带来更强任务适应性的同时也可能降低稳定性。
+\end{alertblock}
+
+\begin{block}{设计动机}
+Frozen SSL-DQN 的 encoder 只由 reconstruction loss 训练，可能保留与控制无关的观测细节。Fine-tune 版本把 encoder 接到 DQN 前端，并在 DQN 阶段继续更新，使 latent 表征向价值估计和动作选择对齐。
+\end{block}
+\end{frame}
+
+\begin{frame}{RQ4：Q-guided 表征是否更快？}
+\small
+\begin{block}{区别于 SSL fine-tune}
+SSL fine-tune 是先用 reconstruction 训练 encoder，再在 DQN 阶段用 TD loss 微调；QGR-DQN 在 DQN 前就用 Bellman target 和 Q-supervised contrastive loss 联合训练 encoder/Q head，再用它们初始化 DQN。
+\end{block}
+
+\vspace{0.05cm}
+\centering
+\includegraphics[width=\textwidth]{figure/qgr_pipeline_row_joint_v2.png}
+
+\vspace{-0.05cm}
+\begin{alertblock}{核心目标}
+\[
+\mathcal{L}_{\mathrm{QGR}}=\mathcal{L}_{\mathrm{TD}}+\lambda\mathcal{L}_{\mathrm{QSupCon}},
+\quad
+w_{ij}=\exp\!\left(-\frac{\lVert Q_i-Q_j\rVert_\infty}{\tau_q}\right)
+\]
+\vspace{-0.25cm}
+\[
+\mathcal{L}_{\mathrm{QSupCon}}
+=-\log
+\frac{w_{ip}\exp(z_i^\top z_p/\tau_z)}
+{w_{ip}\exp(z_i^\top z_p/\tau_z)+\sum_{j\neq i,p}(1-w_{ij})\exp(z_i^\top z_j/\tau_z)}
+\]
+\vspace{-0.22cm}
+{\scriptsize
+其中 $p$ 是与 anchor 的 Q 向量最接近的 positive；Q 越相似，$z$ 被拉得越近，Q 越不同，$z$ 被推得越远。
+}
+\end{alertblock}
+\end{frame}
+
+\begin{frame}{RQ4：QGR-DQN 与 SSL-DQN 的指标对比}
+\small
+\vspace{-0.25cm}
+\begin{table}
+\centering
+\begin{tabular}{ccccc}
+\toprule
+Pipeline & $M=128$ & $M=256$ & $M=512$ & $M=1024$ \\
+\midrule
+SSL-DQN & 362 & 352 & 312 & 320 \\
+QGR-DQN & 338 & 310 & 300 & 295 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\vspace{-0.35cm}
+\footnotesize
+表中为 20 seeds 下达到 90\% success rate 所需 episodes 的平均值。
+
+\vspace{0.05cm}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\centering
+\includegraphics[width=\textwidth,height=0.34\textheight,keepaspectratio]{fig_sdqc_sample_efficiency.pdf}
+
+\column{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth,height=0.34\textheight,keepaspectratio]{fig_sdqc_final_performance.pdf}
+\end{columns}
+
+\vspace{0.02cm}
+\footnotesize
+\textbf{观察：}QGR-DQN 在四个 $M$ 下都更早达到 90\% 成功率，平均 ep90 从 SSL-DQN 的 336.9 降至 310.6；最终 solved rate 与 SSL-DQN 持平，二者最终都能学到成功策略。
+\end{frame}
+
+\begin{frame}{RQ5：SSL 的提升是否只是因为多了一层网络？}
+\small
+\begin{table}
+\centering
+\begin{tabular}{ccccc}
+\toprule
+Pipeline & $M=128$ & $M=256$ & $M=512$ & $M=1024$ \\
+\midrule
+SSL-DQN & 362 & 352 & 312 & 320 \\
+DQN-only & 400 & 400 & 1112 & 2700 \\
+Extra-layer DQN & 278 & 342 & 370 & 780 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{block}{结论}
+多一层网络确实解释了一部分提升：Extra-layer DQN 明显优于 DQN-only。
+\end{block}
+
+\begin{alertblock}{但 SSL 仍有独立贡献}
+在高维观测下，SSL-DQN 仍比 Extra-layer DQN 更稳，尤其 $M=1024$ 时为 320 vs 780 episodes。因此 SSL 的收益不只是网络更深。
+
+\vspace{2pt}
+\footnotesize
+注：更严格的消融应使用 $M\to 64\to 256\to 256\to 4$，即首个隐藏层也设为 64 维，以同时控制“多一层”和“64 维瓶颈”。当前结果主要排除纯层数影响，结论应保守表述。
+\end{alertblock}
+\end{frame}
+
+\begin{frame}{RQ6：是否依赖大的 hidden dimension？}
+\small
+\begin{table}
+\centering
+\begin{tabular}{cccc}
+\toprule
+Setting & SSL-DQN & DQN-only & Extra-layer DQN \\
+\midrule
+$M=128$, hidden=64 & 390 / 0.80 & 360 / 1.00 & 410 / 1.00 \\
+$M=1024$, hidden=64 & 360 / 1.00 & 1260 / 0.80 & 630 / 0.60 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\vspace{-0.1cm}
+\small
+表中数值为：episodes to 90\% / final success rate。
+
+\begin{block}{结论}
+SSL 不完全依赖大 hidden dimension。在低维 $M=128$ 下，hidden=64 时 SSL 没有优势；但在高维 $M=1024$ 下，SSL 仍显著优于 DQN-only 和 Extra-layer DQN。
+\end{block}
+\end{frame}
+
+\begin{frame}{学习曲线与最终性能}
+\vspace{-0.25cm}
+\centering
+\includegraphics[width=\textwidth,height=0.36\textheight,keepaspectratio]{../analysis_output_updated/learning_curves.pdf}
+
+\vspace{0.05cm}
+\includegraphics[width=\textwidth,height=0.33\textheight,keepaspectratio]{../analysis_output_updated/final_performance.pdf}
+
+\vspace{0.02cm}
+\footnotesize
+\textbf{观察：}SSL-DQN 收敛稳定；QGR-DQN 在保持最终 solved 的同时整体更早收敛；DQN-only 在高维下最终成功率下降；encoder fine-tuning 更快但稳定性略弱。
+\end{frame}
+
+\begin{frame}{总结}
+\small
+\begin{enumerate}
+  \item \textbf{观测维度影响 DQN：}DQN-only 随 $M$ 增大显著退化，$M=1024$ 时最终成功率仅 0.30。
+  \item \textbf{SSL 有效：}SSL-DQN 在所有 $M$ 下保持高样本效率和 1.00 final success rate。
+  \item \textbf{Encoder fine-tuning 有效但需保守：}RL loss 能让表征更任务相关，3 seeds 下 ep90 进一步下降，但 $M=512$ 出现一次最终失败。
+  \item \textbf{Q-guided 表征更直接：}QGR-DQN 在预训练阶段注入价值信息，20 seeds 下平均 ep90 从 SSL-DQN 的 336.9 降至 310.6，并在所有 $M$ 下达到 final solved rate 1.00。
+  \item \textbf{多一层网络不是全部原因：}Extra-layer DQN 改善明显，但高维下仍弱于 SSL-DQN。
+  \item \textbf{小 hidden 下仍有高维优势：}hidden=64 且 $M=1024$ 时，SSL-DQN 仍明显优于两个非 SSL baseline。
+\end{enumerate}
+
+\end{frame}
+
+\begin{frame}{参考}
+\small
+\begin{itemize}
+  \item [1] A Survey of State Representation Learning for Deep Reinforcement Learning
+  \item [2] Q-Supervised Contrastive Representation: A State Decoupling Framework for Safe Offline Reinforcement Learning.
+  \item [3] Learning Invariant Representations for Reinforcement Learning without Reconstruction.
+\end{itemize}
+
+\vspace{1.0cm}
+\begin{center}
+\Large 谢谢！
+\end{center}
+\end{frame}
+
+\end{document}

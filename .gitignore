@@ -1,0 +1,74 @@
+# Python
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+eggs/
+*.egg
+
+# Virtual environment
+.venv/
+venv/
+/env/
+
+# IDE
+.vscode/
+.idea/
+.claude/
+.claude-plugin/
+
+# Logs
+*.log
+texput.log
+logs*.txt
+logs*.txt.gz
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment
+.env
+
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.nav
+*.out
+*.snm
+*.synctex.gz
+*.toc
+*.xdv
+
+# Archives and local handoff files
+*.zip
+*.tar
+*.tar.gz
+
+# Large/intermediate experiment outputs
+analysis_output_test/
+results_old/
+results_new_methods*/
+results_sdqc*/
+results_*smoke*/
+results_speedtest/
+results_cpu_smoke/
+results_freeze_smoke/
+results_qinit_smoke/
+results_tuned_smoke/
+
+# Keep these small, curated outputs in git
+!results/
+!analysis_output/
+!paper/key_results_summary.csv
+!paper/qgr_seed_summary.csv

@@ -1,0 +1,323 @@
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue
+}
+
+\setlist[itemize]{leftmargin=1.5em}
+\setlist[enumerate]{leftmargin=1.7em}
+\renewcommand{\arraystretch}{1.2}
+
+\title{QGR-DQN 方法说明：给自己看的版本}
+\author{RL Final Project}
+\date{2026.6.24}
+
+\begin{document}
+\maketitle
+
+\section{一句话先讲清楚}
+
+我们现在展示的方法叫 \textbf{QGR-DQN}，全称可以理解成
+\textbf{Q-guided Representation DQN}。
+
+它想回答的问题是：
+
+\begin{quote}
+普通 SSL-DQN 的 encoder 只学会``怎么重建观测''，但 RL 真正关心的是``哪些状态对决策等价''。
+那能不能在 DQN 正式训练前，先用 Q/Bellman 信号告诉 encoder：
+Q 值相似的状态应该靠近，Q 值不同的状态应该分开？
+\end{quote}
+
+所以 QGR-DQN 的核心不是单纯再加一个网络，而是把 \textbf{价值函数的信息提前注入到表征预训练阶段}。
+
+\section{先对比：SSL-DQN、SSL fine-tune、QGR-DQN 到底差在哪}
+
+\begin{center}
+\begin{tabular}{p{0.22\textwidth}p{0.24\textwidth}p{0.42\textwidth}}
+\toprule
+方法 & encoder 什么时候学 & encoder 被什么信号训练 \\
+\midrule
+SSL-DQN & DQN 前预训练，然后冻结 & reconstruction loss：把高维观测 $o$ 重建回去 \\
+SSL fine-tune DQN & 先 SSL 预训练，DQN 阶段继续更新 & 先 reconstruction，后面由 DQN 的 TD loss 微调 \\
+QGR-DQN & DQN 前预训练 encoder/Q head，然后初始化 DQN & Bellman TD loss + Q-supervised contrastive loss \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\vspace{0.2cm}
+
+更白话地说：
+
+\begin{itemize}
+  \item \textbf{SSL-DQN}：先让 encoder 学会压缩/重建观测，再让 DQN 用这个 latent 学控制。
+  \item \textbf{SSL fine-tune DQN}：先按 SSL-DQN 来，但 DQN 训练时不冻结 encoder，让 TD loss 继续改 encoder。
+  \item \textbf{QGR-DQN}：DQN 还没开始在线训练前，就先用 Bellman/Q 信号训练 encoder，让 latent 一开始就更像``价值结构空间''。
+\end{itemize}
+
+\section{Pipeline 对照}
+
+下面这张图是完整 pipeline 对照。我们的方法是第 5 行 \textbf{QGR-DQN}。注意重点是左半部分的
+\textbf{Q-guided joint pretraining}：encoder 和 Q head 是一起训练的。
+
+\begin{center}
+\includegraphics[width=0.98\textwidth]{figure/six_pipelines_image2_v10_joint_pretrain.png}
+\end{center}
+
+可以按下面顺序读这张图：
+
+\begin{enumerate}
+  \item 原始真实状态是 $8\times 8$ GridWorld 的 one-hot 状态 $s$。
+  \item agent 看到的不是 $s$，而是随机投影后的高维观测 $o\in\mathbb{R}^M$。
+  \item encoder 把 $o$ 压到 $z\in\mathbb{R}^{64}$。
+  \item Q head 根据 $z$ 输出四个动作的 Q 值：$Q(z,a)$。
+  \item 预训练时，用 Bellman loss 学 Q，用 Q-supervised contrastive loss 反过来约束 $z$ 的几何结构。
+  \item 预训练完成后，把 encoder 和 Q head 拷贝进 DQN，开始正常 Double DQN 训练。
+\end{enumerate}
+
+\section{第一部分损失：Bellman TD loss}
+
+QGR-DQN 先在一个离线数据集上训练 Q head。这里的离线数据集不是人类专家数据，而是因为 GridWorld 很小，我们可以枚举所有
+\[
+64 \text{ states} \times 4 \text{ actions} = 256
+\]
+个 transition。
+
+对一个样本 $(o,a,r,o',d)$，encoder 得到
+\[
+z=f_\theta(o),
+\quad
+z'=f_\theta(o').
+\]
+
+Q head 输出
+\[
+Q_\phi(z,a).
+\]
+
+Bellman target 是
+\[
+y = r + \gamma(1-d)\max_{a'} Q_{\bar{\phi}}(f_{\bar{\theta}}(o'), a'),
+\]
+其中带横线的 $\bar{\theta},\bar{\phi}$ 表示 target network，代码里每 100 步同步一次。
+
+Bellman loss 是
+\[
+\mathcal{L}_{\mathrm{TD}}
+=
+\mathbb{E}\left[
+\left(Q_\phi(f_\theta(o),a)-y\right)^2
+\right].
+\]
+
+这一项的作用很直接：让 Q head 学会估计状态动作价值，同时因为 Q head 接在 encoder 后面，梯度也会更新 encoder。
+
+\section{第二部分损失：Q-supervised contrastive loss}
+
+只用 Bellman loss 还不够，因为 Q head 可以自己适配 encoder 输出，不一定强迫 latent 空间有清楚的结构。
+
+所以我们加了一个 contrastive loss。它的目标是：
+
+\begin{quote}
+如果两个状态的 Q 向量很像，说明它们对当前任务的决策意义接近，那么它们的 latent $z$ 应该靠近；
+如果两个状态的 Q 向量差别很大，说明它们的决策意义不同，那么它们的 latent $z$ 应该分开。
+\end{quote}
+
+每个状态的 Q 向量是
+\[
+Q_i = \left[Q(z_i,\text{up}), Q(z_i,\text{down}), Q(z_i,\text{left}), Q(z_i,\text{right})\right].
+\]
+
+两个状态的 Q 距离用无穷范数：
+\[
+d_Q(i,j)=\lVert Q_i-Q_j\rVert_\infty.
+\]
+
+把 Q 距离转成相似度权重：
+\[
+w_{ij}=\exp\left(-\frac{d_Q(i,j)}{\tau_q}\right).
+\]
+
+所以：
+
+\begin{itemize}
+  \item 如果 $Q_i$ 和 $Q_j$ 很像，$d_Q(i,j)$ 小，$w_{ij}$ 接近 1。
+  \item 如果 $Q_i$ 和 $Q_j$ 差很远，$d_Q(i,j)$ 大，$w_{ij}$ 接近 0。
+\end{itemize}
+
+对每个 anchor $i$，代码会选择一个 Q 最相似的样本作为 positive：
+\[
+p(i)=\arg\max_{j\neq i} w_{ij}.
+\]
+
+latent 相似度用归一化后的点积：
+\[
+\mathrm{sim}(i,j)=\exp\left(\frac{\tilde{z}_i^\top \tilde{z}_j}{\tau_z}\right),
+\quad
+\tilde{z}=\frac{z}{\lVert z\rVert_2}.
+\]
+
+最终的 Q-supervised contrastive loss 可以写成：
+\[
+\mathcal{L}_{\mathrm{QSupCon}}(i)
+=
+-\log
+\frac{
+w_{i p}\,\mathrm{sim}(i,p)
+}{
+w_{i p}\,\mathrm{sim}(i,p)
++
+\sum_{j\neq i,p}(1-w_{ij})\,\mathrm{sim}(i,j)
+}.
+\]
+
+这个式子不用死背，重点看分子和分母：
+
+\begin{itemize}
+  \item 分子：Q 相似的 positive，如果 latent 也相似，分子变大，loss 变小。
+  \item 分母：Q 不相似的 negative，如果 latent 还很相似，分母变大，loss 变大。
+  \item 结果：Q 相似的状态被拉近，Q 不同的状态被推远。
+\end{itemize}
+
+\section{总目标函数}
+
+我们实际使用的 QGR 预训练目标是
+\[
+\mathcal{L}_{\mathrm{QGR}}
+=
+\mathcal{L}_{\mathrm{TD}}
++
+\lambda \mathcal{L}_{\mathrm{QSupCon}}.
+\]
+
+最终 20 seed 实验里使用的是：
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+超参数 & 数值 \\
+\midrule
+预训练学习率 & $3\times 10^{-4}$ \\
+contrastive 系数 $\lambda$ & $0.1$ \\
+latent 维度 & 64 \\
+Q head hidden dim & 256 \\
+预训练 batch size & 128 \\
+DQN episodes & 5000 \\
+DQN epsilon & $1.0\rightarrow 0.05$，前 20\% episode 线性衰减 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{它是不是交替优化？}
+
+严格说，我们当前代码里 \textbf{不是} ``训练一步 DQN，再用 DQN 的 Q 回来训练一步 encoder'' 这种在线交替。
+
+我们的实际流程是：
+
+\begin{enumerate}
+  \item 先枚举 GridWorld 的所有 transition，形成离线数据集。
+  \item 在 DQN 正式训练前，联合训练 encoder 和 Q head。
+  \item 每一步预训练里，同时计算 TD loss 和 Q-supervised contrastive loss。
+  \item 两个 loss 相加后，一次反向传播，同时更新 encoder 和 Q head。
+  \item 预训练结束后，把 encoder/Q head 拷贝进 DQN。
+  \item 然后正常跑 Double DQN。
+\end{enumerate}
+
+所以更准确的说法是：
+
+\begin{quote}
+QGR-DQN 保留了 SDQC ``用 Q 信息监督表征'' 的精神，但在我们的 GridWorld 设置下实现为
+\textbf{Q-guided joint pretraining + DQN initialization}。
+\end{quote}
+
+\section{为什么这可能更快？}
+
+SSL-DQN 的 reconstruction 目标是：
+\[
+o \rightarrow z \rightarrow \hat{o}.
+\]
+
+它关心的是 ``$z$ 里有没有足够信息重建观测''。但 GridWorld 控制关心的是：
+
+\begin{quote}
+从这个状态出发，哪些动作更接近 goal？
+\end{quote}
+
+QGR-DQN 在预训练时已经让 $z$ 看到 Q/Bellman 信号，因此 DQN 一开始不是从纯 reconstruction latent 开始学，而是从一个已经带有价值结构的 latent 开始学。
+
+直觉上，它应该能减少 DQN 前期摸索的时间，所以我们主要期待它在 \textbf{episodes to 90\% success} 上优于 SSL-DQN。
+
+\section{结果应该怎么看}
+
+20 seed 下的核心结果是：
+
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+方法 & $M=128$ & $M=256$ & $M=512$ & $M=1024$ \\
+\midrule
+SSL-DQN ep90 & 363 & 353 & 313 & 320 \\
+QGR-DQN ep90 & 338 & 310 & 300 & 295 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+平均来看：
+\[
+\text{SSL-DQN 平均 ep90}=336.9,
+\quad
+\text{QGR-DQN 平均 ep90}=310.6.
+\]
+
+也就是说，QGR-DQN 平均更早达到 90\% success。
+
+最终成功率方面，PPT 里我们按 ``最终是否解决任务'' 来说：
+
+\begin{itemize}
+  \item SSL-DQN：四个 $M$ 都能稳定解决。
+  \item QGR-DQN：四个 $M$ 也都达到解决标准；其中 $M=128/256$ 的 raw final success rate 是 0.95，但按 solved criterion 仍视为成功。
+\end{itemize}
+
+\section{它公平吗？有什么要小心说的？}
+
+这套对比总体是合理的，因为：
+
+\begin{itemize}
+  \item 环境一样：同一个 8x8 GridWorld。
+  \item 观测一样：同样的随机投影 $M\in\{128,256,512,1024\}$。
+  \item DQN 设置一样：Double DQN、5000 episodes、同样 replay buffer、epsilon、hidden dim。
+  \item latent 维度一样：都是 64。
+\end{itemize}
+
+但它也不是一个``完全没有额外信息''的方法。QGR-DQN 比 SSL-DQN 多用了一份 Bellman/Q 监督信号，而且利用 GridWorld 很小的特点枚举了所有 state-action transition。
+
+所以汇报时最稳的说法是：
+
+\begin{quote}
+在相同 DQN 训练设置下，QGR-DQN 说明：如果在表征预训练阶段加入任务相关的 Q/Bellman 信号，encoder 可以学到比纯 reconstruction 更贴近控制目标的 latent，从而进一步提升早期样本效率。
+\end{quote}
+
+不要把它说成：
+
+\begin{quote}
+QGR-DQN 在所有设置下无条件优于 SSL-DQN。
+\end{quote}
+
+\section{最后用一句话记住}
+
+\textbf{SSL-DQN} 让 encoder 学会``压缩并重建观测''；
+\textbf{QGR-DQN} 让 encoder 在 DQN 训练前就学会``哪些状态在价值/决策上相似''。
+
+这就是为什么它叫 Q-guided representation。
+
+\end{document}
